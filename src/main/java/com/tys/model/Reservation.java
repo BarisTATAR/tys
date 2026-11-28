@@ -36,7 +36,8 @@ public class Reservation {
     @Column(name = "baby_guest_number")   // Total guest number
     private Integer babyGuestNumber;
 
-    @Column(name = "reservation_message")   // Total guest number
+    // Giriş kuralı (InputRules.MAX_TEXT) ile aynı uzunluk; eski şemada 255 idi (V5 genişletir)
+    @Column(name = "reservation_message", length = 1000)
     private String reservationMessage;
 
     @Column(name = "check_in_date")    //Reservation start date

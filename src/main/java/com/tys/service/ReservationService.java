@@ -6,16 +6,20 @@ import com.tys.client.ObjectFactory;
 import com.tys.client.SnfEnumKonaklayanCikisTurleri;
 import com.tys.client.SnfEnumKonaklayanKullanimSekli;
 import com.tys.client.Sonuc;
+import com.tys.channel.InventoryChangedEvent;
 import com.tys.dto.ReservationDto;
 import com.tys.dto.RoomDto;
+import com.tys.enums.ChannelReservationStatus;
 import com.tys.enums.ReservationStatus;
 import com.tys.mapper.GuestMapper;
 import com.tys.mapper.ReservationMapper;
 import com.tys.model.Company;
 import com.tys.model.Payment;
+import com.tys.model.ChannelReservation;
 import com.tys.model.Reservation;
 import com.tys.model.Room;
 import com.tys.model.Guest;
+import com.tys.repository.ChannelReservationRepository;
 import com.tys.repository.CompanyRepository;
 import com.tys.repository.GuestRepository;
 import com.tys.repository.KbsNoticeRepository;
@@ -30,6 +34,7 @@ import com.tys.util.ReservationDateUtils;
 import com.tys.validation.InputRules;
 import jakarta.transaction.Transactional;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -66,11 +71,13 @@ public class ReservationService {
     private final KbsCredentialService kbsCredentialService;
     private final KbsNoticeRepository kbsNoticeRepository;
     private final ObjectProvider<KbsNotificationService> kbsNotifications;
+    private final ApplicationEventPublisher events;
+    private final ChannelReservationRepository channelReservations;
     private final String RESERVATION_MADE_MESSAGE = " rezervasyonunuz başarıyla oluşturulmuştur.";
     private final String CHECK_IN_DONE_MESSAGE = " giriş işlemleriniz başarıyla tamamlanmıştır.";
     private final String CHECK_OUT_DONE_MESSAGE = " çıkış işlemleriniz başarıyla tamamlanmıştır. Görüşleriniz bizim için değerli, bizi değerlendirmeyi unutmayın.";
 
-    public ReservationService(ReservationRepository reservationRepository, ReservationMapper reservationMapper, GuestMapper guestMapper, RoomRepository roomRepository, GuestRepository guestRepository, PaymentRepository paymentRepository, CompanyRepository companyRepository, ReservationCafeItemService reservationCafeItemService, RoomService roomService, VatanSmsService vatanSmsService, KbsService kbsService, KbsCredentialService kbsCredentialService, KbsNoticeRepository kbsNoticeRepository, ObjectProvider<KbsNotificationService> kbsNotifications) {
+    public ReservationService(ReservationRepository reservationRepository, ReservationMapper reservationMapper, GuestMapper guestMapper, RoomRepository roomRepository, GuestRepository guestRepository, PaymentRepository paymentRepository, CompanyRepository companyRepository, ReservationCafeItemService reservationCafeItemService, RoomService roomService, VatanSmsService vatanSmsService, KbsService kbsService, KbsCredentialService kbsCredentialService, KbsNoticeRepository kbsNoticeRepository, ObjectProvider<KbsNotificationService> kbsNotifications, ApplicationEventPublisher events, ChannelReservationRepository channelReservations) {
         this.reservationRepository = reservationRepository;
         this.reservationMapper = reservationMapper;
         this.guestMapper = guestMapper;
@@ -85,6 +92,15 @@ public class ReservationService {
         this.kbsCredentialService = kbsCredentialService;
         this.kbsNoticeRepository = kbsNoticeRepository;
         this.kbsNotifications = kbsNotifications;
+        this.events = events;
+        this.channelReservations = channelReservations;
+    }
+
+    /** Kanal yöneticisine (HotelRunner) müsaitlik gönderimi işlem tamamlanınca yapılır. */
+    private void inventoryChanged(Long companyId) {
+        if (companyId != null) {
+            events.publishEvent(new InventoryChangedEvent(companyId));
+        }
     }
 
     @Transactional
@@ -231,6 +247,7 @@ public class ReservationService {
                 request.getBabyGuestNumber() != null ? request.getBabyGuestNumber() : existingReservation.getBabyGuestNumber(),
                 totalRoomCapacity(existingReservation));
         reservationRepository.save(existingReservation);
+        inventoryChanged(companyId);
         if (checkingIn) {
             queueKbs(existingReservation.getId(), kbsCheckInTargets, existingReservation, true);
             return KbsNotificationService.QUEUED;
@@ -862,8 +879,9 @@ public class ReservationService {
         }
     }
 
+    /** @return oluşturulan rezervasyonun numarası */
     @Transactional
-    public void createReservation(CreateReservationRequest request, Long companyId) {
+    public Long createReservation(CreateReservationRequest request, Long companyId) {
         if (request.getRoomList() == null || request.getRoomList().isEmpty()) {
             throw new IllegalArgumentException("Rezervasyonda en az bir oda olmalıdır.");
         }
@@ -951,6 +969,86 @@ public class ReservationService {
         }
 
         reservationRepository.save(reservation);
+        inventoryChanged(companyId);
+        return reservation.getId();
+    }
+
+    /**
+     * Kanal yöneticisinden (HotelRunner) gelen değişiklik: tarihler, odalar, kişi sayıları, tip ve açıklama.
+     * Yalnız check-in yapılmamış rezervasyona uygulanır; oda müsaitliği satır kilidi altında yeniden denetlenir.
+     */
+    @Transactional
+    public void applyChannelChange(Long reservationId, Long companyId, LocalDate checkIn, LocalDate checkOut,
+                                   List<Integer> roomNumbers, int adults, int children, int babies,
+                                   com.tys.enums.ReservationType type, String message) {
+        Reservation reservation = reservationRepository.findById(reservationId)
+                .orElseThrow(() -> new IllegalStateException("TYS rezervasyonu bulunamadı (silinmiş olabilir)."));
+        assertReservationCompany(reservation, companyId);
+        ReservationStatus status = reservation.getReservationStatus();
+        if (status != null && status != ReservationStatus.RESERVATION_MADE && status != ReservationStatus.GUEST_INFORMATION_ENTERED) {
+            throw new IllegalStateException("Rezervasyon " + statusLabel(status) + " durumunda; kanal değişikliği otomatik uygulanmadı.");
+        }
+        if (checkIn == null || checkOut == null || !checkOut.isAfter(checkIn)) {
+            throw new IllegalArgumentException("Kanaldan gelen giriş/çıkış tarihleri geçersiz.");
+        }
+        reservation.setCheckInDate(checkIn.atStartOfDay());
+        reservation.setCheckOutDate(checkOut.atStartOfDay());
+        if (reservation.getRooms() != null) {
+            reservation.getRooms().size();
+        }
+        List<CreateRoomRequest> rooms = new ArrayList<>();
+        for (Integer number : roomNumbers) {
+            CreateRoomRequest room = new CreateRoomRequest();
+            room.setNumber(number);
+            rooms.add(room);
+        }
+        syncReservationRooms(reservation, rooms, true);
+        InputRules.stayCounts(adults, children, babies, totalRoomCapacity(reservation));
+        reservation.setAdultGuestNumber(adults);
+        reservation.setChildGuestNumber(children);
+        reservation.setBabyGuestNumber(babies);
+        if (type != null) {
+            reservation.setReservationType(type);
+        }
+        if (message != null) {
+            InputRules.plainText(message, "Açıklama", InputRules.MAX_TEXT, false);
+            reservation.setReservationMessage(message.trim());
+        }
+        reservationRepository.save(reservation);
+        inventoryChanged(companyId);
+    }
+
+    /**
+     * Kanal iptali: check-in yapılmamış rezervasyon iptal edilir (kayıt ve ödemeler korunur, oda boşalır).
+     * Check-in yapılmışsa otomatik iptal edilmez.
+     */
+    @Transactional
+    public void cancelChannelReservation(Long reservationId, Long companyId) {
+        Reservation reservation = reservationRepository.findById(reservationId).orElse(null);
+        if (reservation == null) {
+            return;
+        }
+        assertReservationCompany(reservation, companyId);
+        ReservationStatus status = reservation.getReservationStatus();
+        if (status == ReservationStatus.CANCELLED) {
+            return;
+        }
+        if (status == ReservationStatus.CHECK_IN_DONE || status == ReservationStatus.CHECK_OUT_DONE) {
+            throw new IllegalStateException("Kanal rezervasyonu iptal etti ama TYS'de " + statusLabel(status)
+                    + "; otomatik iptal edilmedi. Elle kontrol edin.");
+        }
+        reservation.setReservationStatus(ReservationStatus.CANCELLED);
+        reservationRepository.save(reservation);
+        inventoryChanged(companyId);
+    }
+
+    private static String statusLabel(ReservationStatus status) {
+        return switch (status) {
+            case CHECK_IN_DONE -> "check-in yapılmış";
+            case CHECK_OUT_DONE -> "check-out yapılmış";
+            case CANCELLED -> "iptal edilmiş";
+            default -> "işlemde";
+        };
     }
 
     /**
@@ -977,12 +1075,36 @@ public class ReservationService {
         if (status == ReservationStatus.CANCELLED) {
             return "Rezervasyon zaten iptal edilmiş.";
         }
+        // Kanaldan (HotelRunner) gelen rezervasyon silinmez, iptal edilir: kanal kaydıyla bağı korunur ve kanal sonradan
+        // değişiklik gönderirse TYS'de kendiliğinden yeniden açılmaz. Rezervasyon kanalda hâlâ geçerli olabileceği için
+        // kanal kaydı "İlgilenilmeli" olur.
+        ChannelReservation channelRecord = channelReservations
+                .findFirstByCompanyIdAndReservationId(companyId, reservation.getId()).orElse(null);
+        if (channelRecord != null) {
+            reservation.setReservationStatus(ReservationStatus.CANCELLED);
+            reservationRepository.save(reservation);
+            String channel = channelRecord.getChannelDisplay() != null && !channelRecord.getChannelDisplay().isBlank()
+                    ? channelRecord.getChannelDisplay().trim() : "kanal";
+            if (channelRecord.getStatus() != ChannelReservationStatus.CANCELLED) {
+                channelRecord.setStatus(ChannelReservationStatus.NEEDS_ATTENTION);
+                channelRecord.setMessage("TYS'de işletme tarafından iptal edildi (rezervasyon #" + reservation.getId()
+                        + "); oda kanallarda yeniden satışa açıldı. Rezervasyon " + channel + " tarafında hâlâ geçerli olabilir: "
+                        + "misafir gelmeyecekse kanalda veya HotelRunner panelinden de iptal edin, sonra \"Çözüldü\" deyin.");
+                channelRecord.setUpdatedAt(LocalDateTime.now());
+                channelReservations.save(channelRecord);
+            }
+            inventoryChanged(companyId);
+            return "Kanaldan (" + channel + ") gelen rezervasyon silinmedi, iptal edildi ve oda boşaltıldı. "
+                    + "Rezervasyon kanalda hâlâ geçerli olabilir: misafir gelmeyecekse kanalda veya HotelRunner panelinden de iptal edin.";
+        }
         if (!paymentRepository.findAllByReservationIdOrderByIdAsc(reservation.getId()).isEmpty()) {
             reservation.setReservationStatus(ReservationStatus.CANCELLED);
             reservationRepository.save(reservation);
+            inventoryChanged(companyId);
             return "Rezervasyonun ödeme kaydı olduğu için silinmedi, iptal edildi. Ödeme kayıtları korunur ve oda boşaltıldı.";
         }
         reservationRepository.delete(reservation);
+        inventoryChanged(companyId);
         return "Rezervasyon silindi.";
     }
 

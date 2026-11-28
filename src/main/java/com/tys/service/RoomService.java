@@ -41,6 +41,8 @@ public class RoomService {
     private final ReservationRepository reservationRepository;
     private final CompanyRepository companyRepository;
     private final RoomMapper roomMapper;
+    private final com.tys.repository.ChannelRoomMappingRepository channelRoomMappings;
+    private final org.springframework.context.ApplicationEventPublisher events;
 
     @Transactional
     public void createRoom(CreateRoomRequest request, Long actorCompanyId, boolean admin) {
@@ -76,7 +78,13 @@ public class RoomService {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Oda " + room.getNumber() + " rezervasyon kayıtlarında kullanıldığı için silinemez.");
         }
+        Long companyId = room.getCompany() != null ? room.getCompany().getId() : null;
+        // Kanal oda eşlemesinden de çıkar; o oda tipinin müsaitliği azalır
+        channelRoomMappings.deleteAllByRoomId(room.getId());
         roomRepository.delete(room);
+        if (companyId != null) {
+            events.publishEvent(new com.tys.channel.InventoryChangedEvent(companyId));
+        }
     }
 
     @Transactional

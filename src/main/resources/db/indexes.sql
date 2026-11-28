@@ -14,3 +14,8 @@ CREATE INDEX IF NOT EXISTS idx_payment_date ON tys.payment (payment_date);
 CREATE INDEX IF NOT EXISTS idx_cafe_company ON tys.cafe (company_id);
 CREATE INDEX IF NOT EXISTS idx_reservation_cafe_item_reservation ON tys.reservation_cafe_item (reservation_id);
 CREATE INDEX IF NOT EXISTS idx_rating_company ON tys.rating (company_id);
+CREATE INDEX IF NOT EXISTS idx_channel_room_mapping_company ON tys.channel_room_mapping (company_id, inv_code);
+CREATE INDEX IF NOT EXISTS idx_channel_reservation_company_updated ON tys.channel_reservation (company_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_channel_reservation_reservation ON tys.channel_reservation (reservation_id);
+CREATE INDEX IF NOT EXISTS idx_channel_api_log_company ON tys.channel_api_log (company_id, id);
+CREATE INDEX IF NOT EXISTS idx_channel_api_log_created ON tys.channel_api_log (created_at);

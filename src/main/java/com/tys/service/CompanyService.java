@@ -49,6 +49,11 @@ public class CompanyService {
     private final CafeRepository cafeRepository;
     private final RulesFileRepository rulesFileRepository;
     private final RulesApprovalLinkRepository rulesApprovalLinkRepository;
+    private final com.tys.repository.ChannelConnectionRepository channelConnections;
+    private final com.tys.repository.ChannelReservationRepository channelReservations;
+    private final com.tys.repository.ChannelInventoryStateRepository channelInventoryStates;
+    private final com.tys.repository.ChannelRoomMappingRepository channelRoomMappings;
+    private final com.tys.repository.ChannelApiLogRepository channelApiLogs;
 
     @Transactional
     public void createCompany(CreateCompanyRequest request) {
@@ -101,6 +106,12 @@ public class CompanyService {
         kbsCredentialService.deleteForCompany(company.getId());
         rulesApprovalLinkRepository.deleteAllByCompanyId(company.getId());
         rulesFileRepository.findByCompanyId(company.getId()).ifPresent(rulesFileRepository::delete);
+        // Kanal (HotelRunner) bağlantısı ve kayıtları
+        channelRoomMappings.deleteAllByCompanyId(company.getId());
+        channelInventoryStates.deleteAllByCompanyId(company.getId());
+        channelReservations.deleteAllByCompanyId(company.getId());
+        channelApiLogs.deleteAllByCompanyId(company.getId());
+        channelConnections.findByCompanyId(company.getId()).ifPresent(channelConnections::delete);
         companyRepository.delete(company);
     }
 
