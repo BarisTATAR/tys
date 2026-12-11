@@ -10,6 +10,7 @@ import com.tys.channel.hotelrunner.HotelRunnerException;
 import com.tys.channel.hotelrunner.HotelRunnerModels.ReservationPage;
 import com.tys.channel.hotelrunner.HotelRunnerModels.UpdateResult;
 import com.tys.enums.ChannelReservationStatus;
+import com.tys.mobile.MobilePushTexts;
 import com.tys.model.ChannelConnection;
 import com.tys.model.ChannelInventoryState;
 import com.tys.model.ChannelReservation;
@@ -27,6 +28,7 @@ import com.tys.security.SecretCipher;
 import com.tys.util.ReservationDateUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -90,6 +92,8 @@ public class ChannelSyncService {
     static final int PAGE_SIZE = 20;
     static final int MAX_PAGES_PER_PULL = 5;
     static final int MIN_POLL_MINUTES = 10;
+    /** Aynı işletmeye senkron hatası bildirimi en sık bu aralıkla gider. */
+    static final long SYNC_FAILURE_NOTICE_MS = TimeUnit.HOURS.toMillis(2);
 
     private final ChannelConnectionRepository connections;
     private final ChannelInventoryStateRepository inventoryStates;
@@ -104,9 +108,11 @@ public class ChannelSyncService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate tx;
     private final boolean schedulerEnabled;
+    private final ApplicationEventPublisher events;
 
     private final ConcurrentHashMap<Long, ReentrantLock> locks = new ConcurrentHashMap<>();
     private final Set<Long> pendingPush = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, Long> lastFailureNotice = new ConcurrentHashMap<>();
 
     public ChannelSyncService(ChannelConnectionRepository connections,
                               ChannelInventoryStateRepository inventoryStates,
@@ -120,7 +126,8 @@ public class ChannelSyncService {
                               SecretCipher secretCipher,
                               ObjectMapper objectMapper,
                               PlatformTransactionManager transactionManager,
-                              @Value("${hotelrunner.scheduler-enabled:true}") boolean schedulerEnabled) {
+                              @Value("${hotelrunner.scheduler-enabled:true}") boolean schedulerEnabled,
+                              ApplicationEventPublisher events) {
         this.connections = connections;
         this.inventoryStates = inventoryStates;
         this.mappings = mappings;
@@ -134,6 +141,7 @@ public class ChannelSyncService {
         this.objectMapper = objectMapper;
         this.tx = new TransactionTemplate(transactionManager);
         this.schedulerEnabled = schedulerEnabled;
+        this.events = events;
     }
 
     // ------------------------------------------------------------------ zamanlanmış işler
@@ -330,6 +338,7 @@ public class ChannelSyncService {
     PullSummary pullLocked(ChannelConnection connection) {
         Counters counters = new Counters();
         boolean ok = true;
+        boolean alert = false;
         String failure = null;
         try {
             Credentials credentials = credentials(connection);
@@ -348,8 +357,12 @@ public class ChannelSyncService {
         } catch (HotelRunnerException ex) {
             ok = false;
             failure = ex.getMessage();
+            alert = isAlertWorthy(ex);
         }
         String message;
+        if (!ok && alert && !Boolean.FALSE.equals(connection.getLastPullOk())) {
+            notifySyncFailure(connection.getCompanyId(), "Rezervasyonlar HotelRunner'dan alınamadı.");
+        }
         if (!ok) {
             message = "Rezervasyonlar alınamadı: " + failure
                     + (counters.received > 0 ? " (bu turda " + counters.describe() + ")" : "");
@@ -494,7 +507,7 @@ public class ChannelSyncService {
                             ? " Hata: " + ChannelReservationMapper.clean(result.errors().toString(), 300) : "";
                     return recordPush(connection, new PushSummary(false, changes.size(), sent,
                             "Müsaitlik kısmen gönderildi (" + sent + "/" + changes.size() + " gün kaydı); HotelRunner \""
-                                    + result.status() + "\" döndü, kalanlar sonraki eşitlemede gönderilecek." + detail));
+                                    + result.status() + "\" döndü, kalanlar sonraki eşitlemede gönderilecek." + detail), true);
                 }
                 saveStates(companyId, chunk, stateByKey);
                 sent += chunk.size();
@@ -502,7 +515,7 @@ public class ChannelSyncService {
         } catch (HotelRunnerException ex) {
             return recordPush(connection, new PushSummary(false, changes.size(), sent,
                     "Müsaitlik gönderilemedi" + (sent > 0 ? " (" + sent + "/" + changes.size() + " gün kaydı gönderildi)" : "")
-                            + ": " + ex.getMessage()));
+                            + ": " + ex.getMessage()), isAlertWorthy(ex));
         }
         Set<String> types = new TreeSet<>();
         changes.forEach(change -> types.add(change.invCode()));
@@ -589,12 +602,23 @@ public class ChannelSyncService {
      * son gönderim başarılıysa "güncel" sonucu kaydı değiştirmez, aynı uyarı tekrar yazılmaz.
      */
     private PushSummary recordPush(ChannelConnection connection, PushSummary summary) {
+        return recordPush(connection, summary, false);
+    }
+
+    /**
+     * @param alert hata telefona "senkron hatası" bildirimi olarak gönderilsin mi (yalnız gerçek HotelRunner hatalarında;
+     *              oda eşlemesi eksikliği ve kendiliğinden düzelen istek sınırı ertelemesi bildirilmez)
+     */
+    private PushSummary recordPush(ChannelConnection connection, PushSummary summary, boolean alert) {
         if (summary.changes() == 0 && summary.ok() && Boolean.TRUE.equals(connection.getLastPushOk())) {
             return summary;
         }
         if (summary.changes() == 0 && Boolean.valueOf(summary.ok()).equals(connection.getLastPushOk())
                 && summary.message().equals(connection.getLastPushMessage())) {
             return summary;
+        }
+        if (alert && !summary.ok() && !Boolean.FALSE.equals(connection.getLastPushOk())) {
+            notifySyncFailure(connection.getCompanyId(), "Müsaitlik HotelRunner'a gönderilemedi.");
         }
         tx.executeWithoutResult(status -> connections.findById(connection.getId()).ifPresent(stored -> {
             stored.setLastPushAt(LocalDateTime.now());
@@ -605,6 +629,26 @@ public class ChannelSyncService {
         connection.setLastPushOk(summary.ok());
         connection.setLastPushMessage(summary.message());
         return summary;
+    }
+
+    /** HotelRunner istek sınırı dolduğunda istek gönderilmeden ertelenir ve kısa sürede kendiliğinden yapılır: bildirilmez. */
+    static boolean isAlertWorthy(HotelRunnerException ex) {
+        return !(ex instanceof HotelRunnerException.RateLimited);
+    }
+
+    /** Mobil uygulamaya "senkron hatası" bildirimi: yalnız başarılıdan hataya geçişte ve 2 saatte en çok bir kez. */
+    private void notifySyncFailure(Long companyId, String what) {
+        long now = System.currentTimeMillis();
+        Long last = lastFailureNotice.get(companyId);
+        if (last != null && now - last < SYNC_FAILURE_NOTICE_MS) {
+            return;
+        }
+        lastFailureNotice.put(companyId, now);
+        try {
+            events.publishEvent(MobilePushTexts.syncFailure(companyId, what));
+        } catch (RuntimeException ex) {
+            log.warn("Mobil bildirim hazırlanamadı (işletme {}): {}", companyId, ex.getMessage());
+        }
     }
 
     private static String key(String invCode, LocalDate date) {
