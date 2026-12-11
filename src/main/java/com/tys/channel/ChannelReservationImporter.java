@@ -11,6 +11,8 @@ import com.tys.dto.RoomDto;
 import com.tys.enums.ChannelReservationStatus;
 import com.tys.enums.ReservationStatus;
 import com.tys.enums.ReservationType;
+import com.tys.mobile.MobilePushTexts;
+import com.tys.mobile.MobilePushTexts.ChannelOutcome;
 import com.tys.model.ChannelConnection;
 import com.tys.model.ChannelReservation;
 import com.tys.model.ChannelRoomMapping;
@@ -27,6 +29,7 @@ import com.tys.service.ReservationService;
 import com.tys.service.RoomService;
 import com.tys.util.ReservationDateUtils;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -75,6 +78,9 @@ public class ChannelReservationImporter {
     private record Decision(ChannelReservationStatus status, String message, Long reservationId, boolean created) {
     }
 
+    /** Kanaldan gelen değişiklik mevcut TYS rezervasyonuna uygulandı (mobil bildirim bu öneke bakar). */
+    private static final String UPDATED_PREFIX = "Rezervasyon güncellendi: #";
+
     private final ChannelReservationRepository channelReservations;
     private final ChannelRoomMappingRepository mappings;
     private final ChannelConnectionRepository connections;
@@ -83,6 +89,7 @@ public class ChannelReservationImporter {
     private final ReservationService reservationService;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate tx;
+    private final ApplicationEventPublisher events;
 
     public ChannelReservationImporter(ChannelReservationRepository channelReservations,
                                       ChannelRoomMappingRepository mappings,
@@ -91,7 +98,8 @@ public class ChannelReservationImporter {
                                       RoomService roomService,
                                       ReservationService reservationService,
                                       ObjectMapper objectMapper,
-                                      PlatformTransactionManager transactionManager) {
+                                      PlatformTransactionManager transactionManager,
+                                      ApplicationEventPublisher events) {
         this.channelReservations = channelReservations;
         this.mappings = mappings;
         this.connections = connections;
@@ -100,6 +108,7 @@ public class ChannelReservationImporter {
         this.reservationService = reservationService;
         this.objectMapper = objectMapper;
         this.tx = new TransactionTemplate(transactionManager);
+        this.events = events;
     }
 
     /**
@@ -125,6 +134,7 @@ public class ChannelReservationImporter {
             // Aynı teslim mesajı tekrar geldi (teslim onayı ulaşmamış olabilir): yeniden işlenmez, onay yeniden verilir
             return new ImportResult(existing, true, false, true, false);
         }
+        ChannelReservationStatus previousStatus = existing == null ? null : existing.getStatus();
         LocalDateTime now = LocalDateTime.now();
         ChannelReservation record = existing != null ? existing : newRecord(companyId, hrNumber, now);
         Long originalId = record.getId();
@@ -156,7 +166,28 @@ public class ChannelReservationImporter {
         boolean ack = decision.status() != ChannelReservationStatus.ERROR;
         boolean confirmable = decision.created() && Boolean.TRUE.equals(reservation.requiresResponse())
                 && reservation.nextStates() != null && reservation.nextStates().contains("confirm");
+        if (!force) {
+            // "Yeniden işle" kullanıcının kendi işlemi: bildirim yalnız kanaldan gelen rezervasyonlarda gider
+            notifyMobile(companyId, previousStatus, decision, reservation, hrNumber);
+        }
         return new ImportResult(saved, ack, decision.created(), false, confirmable);
+    }
+
+    private void notifyMobile(Long companyId, ChannelReservationStatus previousStatus, Decision decision,
+                              Reservation reservation, String hrNumber) {
+        try {
+            boolean updated = decision.message() != null && decision.message().startsWith(UPDATED_PREFIX);
+            String channel = reservation.channelDisplay() != null && !reservation.channelDisplay().isBlank()
+                    ? reservation.channelDisplay() : reservation.channel();
+            var event = MobilePushTexts.forChannelReservation(companyId, new ChannelOutcome(previousStatus, decision.status(),
+                    decision.created(), updated, decision.reservationId(), hrNumber, channel,
+                    reservation.checkinDate(), reservation.checkoutDate(), reservation.totalRooms()));
+            if (event != null) {
+                events.publishEvent(event);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("Mobil bildirim hazırlanamadı ({}): {}", hrNumber, ex.getMessage());
+        }
     }
 
     private static Long existingReservationId(ChannelReservation existing) {
@@ -287,7 +318,7 @@ public class ChannelReservationImporter {
         reservationService.applyChannelChange(existing.getId(), companyId, checkIn, checkOut, roomNumbers,
                 counts.adults(), counts.children(), counts.babies(), type, messageEditedByHotel ? null : newMessage);
         return new Decision(ChannelReservationStatus.PROCESSED,
-                "Rezervasyon güncellendi: #" + existing.getId() + ", oda " + roomsText + ", " + checkIn + " – " + checkOut + "."
+                UPDATED_PREFIX + existing.getId() + ", oda " + roomsText + ", " + checkIn + " – " + checkOut + "."
                         + (messageEditedByHotel ? " Açıklama elle değiştirildiği için yenilenmedi." : ""),
                 existing.getId(), false);
     }
